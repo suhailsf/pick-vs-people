@@ -1,0 +1,13 @@
+video,start,end,score,picked
+SAMPLE film A,0:05,0:15,91,yes
+SAMPLE film A,0:40,0:50,88,yes
+SAMPLE film A,1:30,1:40,86,yes
+SAMPLE film A,2:10,2:20,70,no
+SAMPLE film A,3:30,3:40,64,no
+SAMPLE film A,4:15,4:25,60,no
+SAMPLE film B,0:00,0:10,95,yes
+SAMPLE film B,1:00,1:10,90,yes
+SAMPLE film B,2:45,2:55,83,yes
+SAMPLE film B,3:20,3:30,72,no
+SAMPLE film B,4:05,4:15,69,no
+SAMPLE film B,5:10,5:20,55,no

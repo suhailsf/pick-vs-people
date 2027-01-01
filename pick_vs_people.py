@@ -9,24 +9,28 @@ people picked from the same video, and gives two separate answers:
 
 No dependencies. Tested on Python 3.11, 3.12 and 3.13.
 
-  python pick_vs_people.py demo                       a real run on public data
+  python pick_vs_people.py demo                       seven public models, ranked
   python pick_vs_people.py check tool.csv people.csv  your own picks
+  python pick_vs_people.py rank people.csv A=a.csv B=b.csv   several tools, ranked
   python pick_vs_people.py sheet --video "Spring=7:44"  a blank sheet for people
 """
 
 import argparse
 import csv
 import hashlib
+import itertools
 import json
 import math
+import operator
 import random
 import statistics
 import sys
+import urllib.parse
 import urllib.request
 from collections import namedtuple
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 Moment = namedtuple("Moment", "start end")
 
@@ -34,6 +38,7 @@ BETTER = "better than chance"
 NOT_BETTER = "no better than chance"
 CANNOT_TELL = "can't tell"
 ENOUGH = 10  # with fewer comparisons than this, the answer is always "can't tell"
+ENOUGH_TO_RANK = 20  # with fewer videos than this, no tool is called ahead of another
 
 
 class InputError(Exception):
@@ -364,6 +369,117 @@ def compare(tool, people, share=0.5, shifts=1000, seed=0):
     }
 
 
+# ---------------------------------------------------------------- ranking several tools
+
+PERSON = "Another person"
+
+
+def rank(tools, people, share=0.5, shifts=200, seed=0, rounds=2000, group=None):
+    """Score several tools on the same videos and say which gaps are real.
+
+    `tools` is {name: what read_tool returns}. Only videos where every tool has
+    picks count, so that no tool gets an easier set than another.
+
+    `group` maps a video to a larger unit that counts as one piece of evidence,
+    for when several "videos" are cut from one. One tool is called ahead of
+    another only when so large a gap would be rare between any two of these
+    tools if all were equally good, so that many tools don't bring lucky wins.
+    """
+    if len(tools) < 2:
+        raise InputError("Ranking needs at least two tools.")
+    if PERSON in tools:
+        raise InputError(f"'{PERSON}' is the name of a row in the table. Give that tool another name.")
+    wanted = [v for v in people if any(v in t and t[v]["picks"] for t in tools.values())]
+    videos = [v for v in people if all(v in t and t[v]["picks"] for t in tools.values())]
+    if not videos:
+        raise InputError("No video has picks from people and from every tool. Check that the names match.")
+    crowds = {v: [sorted(m) for m in people[v]["people"].values()] for v in videos}
+    for name, tool in tools.items():
+        for v in videos:
+            if any(m.end > people[v]["seconds"] + 1 for m in tool[v]["picks"]):
+                raise InputError(f"{name} has a pick in '{v}' that ends after the video does.")
+
+    another = [people_score(crowds[v], people[v]["seconds"], share) for v in videos]
+    another = None if None in another else another
+    ceiling = _mean(another) if another else None
+    rows, scores = [], {}
+    for name, tool in tools.items():
+        rng = random.Random(seed)  # the same random places for every tool
+        chance = [0.0] * shifts
+        for v in videos:
+            seconds, picks = people[v]["seconds"], tool[v]["picks"]
+            for i in range(shifts):
+                chance[i] += chosen_score(slide(picks, rng.uniform(0, seconds), seconds), crowds[v], seconds, share)
+        chance = [c / len(videos) for c in chance]
+        scores[name] = [chosen_score(tool[v]["picks"], crowds[v], people[v]["seconds"], share) for v in videos]
+        comparisons = sum(len(tool[v]["picks"]) * len(crowds[v]) for v in videos)
+        row = judge(_mean(scores[name]), chance, ceiling, comparisons)
+        row["name"] = name
+        row["picks"] = sum(len(tool[v]["picks"]) for v in videos)
+        rows.append(row)
+    rows.sort(key=lambda r: -r["score"])
+    order = [r["name"] for r in rows]
+    if another:
+        scores[PERSON] = another
+        order.append(PERSON)
+
+    groups = {}
+    for i, v in enumerate(videos):
+        groups.setdefault(group(v) if group else v, []).append(i)
+    ranges, ahead = _gaps(order, scores, list(groups.values()), random.Random(seed), rounds)
+    for r in rows:
+        r["range"], r["ahead_of"] = ranges[r["name"]], ahead[r["name"]]
+    return {
+        "videos": len(videos),
+        "drawn_as": len(groups),
+        "rows": rows,
+        "another_person": {"score": ceiling, "range": ranges[PERSON], "ahead_of": ahead[PERSON]} if another else None,
+        "left_out": sorted(set(wanted) - set(videos)),
+        "settings": {"overlap": share, "shifts": shifts, "seed": seed, "rounds": rounds},
+    }
+
+
+def _gaps(names, scores, groups, rng, rounds):
+    """A 95% range for each mean, and who is clearly ahead of whom."""
+    ranges, ahead = {n: None for n in names}, {n: [] for n in names}
+    if len(groups) < ENOUGH_TO_RANK:
+        return ranges, ahead
+    sums = [[sum(scores[n][i] for i in g) for g in groups] for n in names]
+    sizes = [len(g) for g in groups]
+    drawn = []
+    for _ in range(rounds):
+        some = rng.choices(range(len(groups)), k=len(groups))
+        size = sum(sizes[g] for g in some)
+        drawn.append([sum(s[g] for g in some) / size for s in sums])
+    for i, n in enumerate(names):
+        column = sorted(d[i] for d in drawn)
+        ranges[n] = column[int(0.025 * rounds)], column[int(0.975 * rounds) - 1]
+
+    # If two tools were equally good, it would be a coin flip which one does better
+    # in each group. So flip the coins many times and note the largest gap of any
+    # pair, in units of its own spread. Only 1 time in 20 is it above the bar.
+    pairs = []
+    for a, b in itertools.combinations(range(len(names)), 2):
+        spread = math.sqrt(sum((x - y) ** 2 for x, y in zip(sums[a], sums[b])))
+        if spread > 1e-9:  # without a spread the two always scored the same
+            pairs.append((a, b, spread))
+    if not pairs:
+        return ranges, ahead
+    largest = []
+    for _ in range(rounds):
+        coins = rng.choices((1, -1), k=len(groups))
+        flipped = [sum(map(operator.mul, coins, s)) for s in sums]
+        largest.append(max(abs(flipped[a] - flipped[b]) / spread for a, b, spread in pairs))
+    bar = sorted(largest)[min(rounds, math.ceil(0.95 * (rounds + 1))) - 1]
+    totals = [sum(s) for s in sums]
+    for a, b, spread in pairs:
+        gap = (totals[a] - totals[b]) / spread
+        if abs(gap) > bar + 1e-9:
+            first, second = (a, b) if gap > 0 else (b, a)
+            ahead[names[first]].append(names[second])
+    return ranges, ahead
+
+
 # ---------------------------------------------------------------- the report
 
 def _pct(x):
@@ -444,31 +560,137 @@ def report(r, name="Your tool"):
     return "\n".join(lines)
 
 
+def rank_report(r):
+    rows, person = r["rows"], r["another_person"]
+    best = rows[0]
+    place = {row["name"]: i for i, row in enumerate(rows, 1)}
+    if best["range"] is None:
+        first = [f"**Can't tell which tool is best.** That needs at least {ENOUGH_TO_RANK} videos, and there are {r['drawn_as']}."]
+    else:
+        close = [row["name"] for row in rows[1:] if row["name"] not in best["ahead_of"]]
+        if close:
+            first = [f"**{best['name']} scored highest, but the test can't separate it from {_and(close)}.**"]
+        else:
+            first = [f"**{best['name']} matches people best.**"]
+        if person:
+            beaten = [row["name"] for row in rows if row["name"] in person["ahead_of"]]
+            if len(beaten) == len(rows):
+                first += ["", f"Another person still matches people better than every tool: {_pct(person['score'])} against {_pct(best['score'])} at best."]
+            elif not beaten:
+                first += ["", "No tool is clearly behind another person."]
+            else:
+                first += ["", f"Another person clearly matches people better than {_and(beaten)}, but not better than the rest."]
+
+    def line(number, name, row):
+        spread = f"{_pct(row['range'][0])} to {_pct(row['range'][1])}" if row["range"] else "can't tell"
+        behind = sorted(place[n] for n in row["ahead_of"] if n in place)
+        text = "can't tell" if row["range"] is None else _places(behind) if behind else "none"
+        return f"| {number} | {name.replace('|', '/')} | {_pct(row['score'])} | {spread} | {text} |"
+
+    lines = first + [
+        "",
+        "| Place | Who picked | Picks that match a person's | Likely range | Clearly ahead of place |",
+        "|---:|---|---:|---:|---|",
+    ]
+    if person:
+        lines.append(line("", PERSON, person))
+    lines += [line(place[row["name"]], row["name"], row) for row in rows]
+    chances = [row["chance"] for row in rows]
+    lines.append(f"| | Random places | {_pct(_mean(chances))} | | |")
+    lines += ["", f"Every tool was scored on the same {r['videos']:,} video(s), with "
+                  f"{min(row['picks'] for row in rows):,} to {max(row['picks'] for row in rows):,} picks each."
+              if len({row["picks"] for row in rows}) > 1 else
+              f"Every tool was scored on the same {r['videos']:,} video(s), with {rows[0]['picks']:,} picks each."]
+    if best["range"] and r["drawn_as"] < r["videos"]:
+        lines[-1] += f" They come from {r['drawn_as']:,} longer ones, and the ranges allow for that."
+    notes = []
+    weak = [row["name"] for row in rows if row["verdict"] != BETTER]
+    if weak:
+        notes.append(f"Not shown to be better than random places: {_and(weak)}.")
+    if max(chances) - min(chances) > 0.03:
+        notes.append(
+            f"The tools' picks differ in length or number, so chance alone gives them {_pct(min(chances))} to "
+            f"{_pct(max(chances))}. Compare the tools with care, because longer picks match more by luck."
+        )
+    if person is None:
+        notes.append("At least one video has picks from only one person, so there is no 'Another person' row.")
+    if r["left_out"]:
+        notes.append(f"Left out, because not every tool has picks there: {_names(r['left_out'])}.")
+    if notes:
+        lines += [""] + [f"- {n}" for n in notes]
+    return "\n".join(lines)
+
+
+def _and(names):
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _places(numbers):
+    """[5, 6, 7] as '5 to 7', and [3, 5] as '3, 5'."""
+    if len(numbers) > 2 and numbers[-1] - numbers[0] == len(numbers) - 1:
+        return f"{numbers[0]} to {numbers[-1]}"
+    return ", ".join(map(str, numbers))
+
+
 def _names(names):
     return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
 # ---------------------------------------------------------------- the real run
 
-QVH = "https://raw.githubusercontent.com/jayleicn/moment_detr/main/"
-QVH_FILES = {
-    "people.jsonl": (
-        QVH + "data/highlight_val_release.jsonl",
-        "f668a1eaea156ec5315e14718999cea043a8cf948d3cafbd8e8d655318c3cd02",
-    ),
-    "tool.jsonl": (
-        QVH + "standalone_eval/sample_val_preds.jsonl",
+RAW = "https://raw.githubusercontent.com/"
+QVH_PEOPLE = (
+    "jayleicn/moment_detr/b7e553ac3b0c898ee6b85e03ee507c064eab89ca/data/highlight_val_release.jsonl",
+    "f668a1eaea156ec5315e14718999cea043a8cf948d3cafbd8e8d655318c3cd02",
+)
+# What each model's own authors published for the same 1,550 searches. Where they
+# published several versions, this is their main one that uses pictures without sound.
+# docs/MODELS.md says more about each file.
+QVH_MODELS = {
+    "Moment-DETR": (
+        "jayleicn/moment_detr/b7e553ac3b0c898ee6b85e03ee507c064eab89ca/"
+        "standalone_eval/sample_val_preds.jsonl",
         "df3227ef84985db846f102e75cda43b5f9f962d12b95b990028eed88f1901b40",
+    ),
+    "EaTR": (
+        "jinhyunj/EaTR/384f09396a32741a73106d2e147bde54cbcce48f/"
+        "eatr_ckpt/best_hl_val_preds.jsonl",
+        "12b47c9bd916ee30ca1fc10fc45e322d8fa5430a8c526ed1ffa8060f2e17bc6f",
+    ),
+    "QD-DETR": (
+        "wjun0830/QD-DETR/f8628f79f7c651b586300b142dbe9b85e43857cc/"
+        "results/video_checkpoint/best_hl_val_preds.jsonl",
+        "0331562d7d1f00aa32c8b7afbde1e84bc64c0a347983187996c80b1627d902f0",
+    ),
+    "UniVTG": (
+        "showlab/UniVTG/32659ac7aeba21742a63274f30eba785fc57e247/"
+        "plot/qvhl/univtg.jsonl",
+        "66575c9dbc57d92ca7e4148dc2178194aaefa4732d356eb3abdb642f295025f2",
+    ),
+    "CG-DETR": (
+        "wjun0830/CGDETR/212b2e49a0893512930d63b9294a8c066347e606/"
+        "results/qvhighlights/best_hl_val_preds.jsonl",
+        "3db62c4889ccec4d2665998136bef70602787a79779c86b52c69575704a6ba0c",
+    ),
+    "TR-DETR": (
+        "mingyao1120/TR-DETR/fca43a9c64f10eb6a055365081e5ff2abdbcafda/"
+        "checkpoint/[V_SOTA]hl-video_tef-exp-2023_07_24_20_09_00/best_hl_val_preds.jsonl",
+        "0e7d9a36eb7072bb7248292682bcc694e9a414c0f38779ae21edfbc7a3fe68c3",
+    ),
+    "TaskWeave": (
+        "EdenGabriel/TaskWeave/2d0569b5bd1a34b939289f48e6a0cbb83f0c10aa/"
+        "results/best_model_hd/best_hl_val_preds.jsonl",
+        "11a84e24efe18844e3793e9b23919727556ab7edddebbfe0cd8c3e1db11f47b9",
     ),
 }
 CLIP = 2  # QVHighlights rates a video in clips of 2 seconds
 
 
-def download(folder):
-    """Fetch the two public files once and check that they are the ones we tested."""
+def download(folder, models):
+    """Fetch the public files once and check that they are the ones we tested."""
     folder.mkdir(parents=True, exist_ok=True)
-    for name, (url, digest) in QVH_FILES.items():
-        path = folder / name
+    for name, (where, digest) in {"people": QVH_PEOPLE, **{m: QVH_MODELS[m] for m in models}}.items():
+        path, url = folder / f"{name}.jsonl", RAW + urllib.parse.quote(where)
         if not path.exists():
             print(f"Downloading {url}", file=sys.stderr)
             try:
@@ -481,19 +703,26 @@ def download(folder):
             raise InputError(f"{path} is not the file this demo was tested with. Delete it and try again.")
 
 
-def convert_qvhighlights(folder, top=5):
-    """Turn the public files into the same two spreadsheets that `check` reads.
+def _load(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
 
-    A person's picks are the clips they rated 4, "Very Good". The tool's long
-    list is its 10 time windows, and its picks are its 5 best-rated clips.
+
+def _save(path, header, rows):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(rows)
+    return path
+
+
+def convert_people(folder):
+    """Turn the raters' file into the spreadsheet that `check` and `rank` read.
+
+    A person's picks are the clips they rated 4, "Very Good".
     """
-    def load(name):
-        with open(folder / name, encoding="utf-8") as f:
-            return [json.loads(line) for line in f]
-
-    predictions = {p["qid"]: p for p in load("tool.jsonl")}
-    tool_rows, people_rows = [], []
-    for item in load("people.jsonl"):
+    rows = []
+    for item in _load(folder / "people.jsonl"):
         video, seconds = f"{item['vid']} #{item['qid']}", item["duration"]
         for clip, scores in zip(item["relevant_clip_ids"], item["saliency_scores"]):
             start = clip * CLIP
@@ -501,24 +730,32 @@ def convert_qvhighlights(folder, top=5):
                 continue
             for i, score in enumerate(scores, 1):
                 if score == 4:
-                    people_rows.append([video, seconds, f"rater {i}", start, min(start + CLIP, seconds)])
+                    rows.append([video, seconds, f"rater {i}", start, min(start + CLIP, seconds)])
+    return _save(folder / "people.csv", ["video", "video_seconds", "person", "start", "end"], rows)
+
+
+def convert_model(folder, name, top=5):
+    """Turn one model's file into the spreadsheet that `check` and `rank` read.
+
+    The model's long list is its time windows, 10 at most, and its picks are its
+    5 best-rated clips.
+    """
+    rows, predictions = [], {p["qid"]: p for p in _load(folder / f"{name}.jsonl")}
+    for item in _load(folder / "people.jsonl"):
+        video, seconds = f"{item['vid']} #{item['qid']}", item["duration"]
         p = predictions[item["qid"]]
         for start, end, score in p["pred_relevant_windows"]:
             if min(end, seconds) > start:
-                tool_rows.append([video, start, min(end, seconds), score, "no"])
+                rows.append([video, start, min(end, seconds), score, "no"])
         clips = [(s, i) for i, s in enumerate(p["pred_saliency_scores"]) if (i + 1) * CLIP <= seconds]
         for score, i in sorted(clips, key=lambda c: (-c[0], c[1]))[:top]:
-            tool_rows.append([video, i * CLIP, (i + 1) * CLIP, score, "yes"])
+            rows.append([video, i * CLIP, (i + 1) * CLIP, score, "yes"])
+    return _save(folder / f"{name}.csv", ["video", "start", "end", "score", "picked"], rows)
 
-    for name, header, rows in (
-        ("tool.csv", ["video", "start", "end", "score", "picked"], tool_rows),
-        ("people.csv", ["video", "video_seconds", "person", "start", "end"], people_rows),
-    ):
-        with open(folder / name, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(header)
-            writer.writerows(rows)
-    return folder / "tool.csv", folder / "people.csv"
+
+def source_video(name):
+    """The YouTube video that a QVHighlights clip was cut from: the 11 characters of its id."""
+    return name[:11]
 
 
 def keep_shared_videos(people):
@@ -530,21 +767,36 @@ def keep_shared_videos(people):
 
 def cmd_check(args):
     r = compare(read_tool(args.tool, args.top), read_people(args.people), args.overlap, args.shifts, args.seed)
-    _finish(r, args, args.name)
+    _show(report(r, args.name), r, args)
+
+
+def cmd_rank(args):
+    tools = {}
+    for name, path in args.tools:
+        if name in tools:
+            raise InputError(f"Two tools are called '{name}'. Write NAME=FILE to tell them apart.")
+        tools[name] = read_tool(path, args.top)
+    r = rank(tools, read_people(args.people), args.overlap, args.shifts, args.seed)
+    _show(rank_report(r), r, args)
 
 
 def cmd_demo(args):
     folder = Path(args.data)
-    download(folder)
-    tool, people = convert_qvhighlights(folder)
+    models = [args.only] if args.only else list(QVH_MODELS)
+    download(folder, models)
+    people = keep_shared_videos(read_people(convert_people(folder)))
+    tools = {m: read_tool(convert_model(folder, m, args.top)) for m in models}
     print("Scoring. This takes about a minute.", file=sys.stderr)
-    r = compare(read_tool(tool), keep_shared_videos(read_people(people)), shifts=args.shifts, seed=args.seed)
-    r["only_tool"] = []  # expected here: videos with too few people were dropped on purpose
-    _finish(r, args, "Moment-DETR")
+    if args.only:
+        r = compare(tools[args.only], people, shifts=args.shifts, seed=args.seed)
+        r["only_tool"] = []  # expected here: videos with too few people were dropped on purpose
+        _show(report(r, args.only), r, args)
+    else:
+        r = rank(tools, people, shifts=args.shifts, seed=args.seed, group=source_video)
+        _show(rank_report(r), r, args)
 
 
-def _finish(r, args, name):
-    text = report(r, name)
+def _show(text, r, args):
     print(text)
     if args.json:
         Path(args.json).write_text(json.dumps(r, indent=2) + "\n", encoding="utf-8")
@@ -568,6 +820,14 @@ def _video(text):
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
     return name, length
+
+
+def _named_file(text):
+    """Split 'My tool=picks.csv' into the name and the file. Without a name, the file's own name is used."""
+    name, equals, path = text.partition("=")
+    if equals and name.strip() and path:
+        return name.strip(), path
+    return Path(text).stem, text
 
 
 def _whole(low):
@@ -595,15 +855,25 @@ def main(argv=None):
     check.add_argument("tool", help="CSV: video,start,end and, if you have them, score,picked")
     check.add_argument("people", help="CSV: video,video_seconds,person,start,end")
     check.add_argument("--name", default="Your tool", help="what to call the tool in the report")
-    check.add_argument("--top", type=_whole(1), default=5, help="how many rows count as picks when none are marked (5)")
-    check.add_argument("--overlap", type=_overlap, default=0.5, help="share of the shorter pick that must overlap (0.5)")
     check.set_defaults(run=cmd_check)
 
-    demo = sub.add_parser("demo", help="a real run: Moment-DETR against the QVHighlights raters")
+    ranking = sub.add_parser("rank", help="rank several tools on the same videos")
+    ranking.add_argument("people", help="CSV: video,video_seconds,person,start,end")
+    ranking.add_argument("tools", nargs="+", type=_named_file, metavar="NAME=FILE",
+                         help="each tool's CSV, with the name to show in the table")
+    ranking.set_defaults(run=cmd_rank)
+
+    for p in (check, ranking):
+        p.add_argument("--top", type=_whole(1), default=5, help="how many rows count as picks when none are marked (5)")
+        p.add_argument("--overlap", type=_overlap, default=0.5, help="share of the shorter pick that must overlap (0.5)")
+
+    demo = sub.add_parser("demo", help="a real run: seven public models against the QVHighlights raters")
+    demo.add_argument("--only", choices=list(QVH_MODELS), help="show the full report for one model instead")
+    demo.add_argument("--top", type=_whole(1), default=5, help="how many of a model's best clips count as its picks (5)")
     demo.add_argument("--data", default="demo-data", help="folder for the downloaded files (demo-data)")
     demo.set_defaults(run=cmd_demo)
 
-    for p, shifts in ((check, 1000), (demo, 200)):
+    for p, shifts in ((check, 1000), (ranking, 200), (demo, 200)):
         p.add_argument("--shifts", type=_whole(100), default=shifts, help=f"how many random places to try ({shifts})")
         p.add_argument("--seed", type=int, default=0, help="change it to draw other random places (0)")
         p.add_argument("--json", metavar="FILE", help="also save every number to this file")

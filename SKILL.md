@@ -1,6 +1,6 @@
 ---
 name: pick-vs-people
-description: Tests whether an AI tool picks the same video moments that people pick. Use when someone wants to check, score or compare an AI clipper, highlight finder or clip-picking prompt against real people's choices, or asks whether its picks are better than chance.
+description: Tests whether an AI tool picks the same video moments that people pick. Use when someone wants to check, score or compare an AI clipper, highlight finder or clip-picking prompt against real people's choices, asks whether its picks are better than chance, or wants to know which of several tools matches people best.
 ---
 
 # pick-vs-people
@@ -14,6 +14,10 @@ Compare an AI tool's picks from a video with picks made by real people. `pick_vs
 3. **If you are the tool being tested,** make your picks before you open the people's file. If you have already seen it, say so and don't run the test.
 4. **Run it:** `python3 pick_vs_people.py check TOOL.csv PEOPLE.csv`
 5. **Report:** give both verdicts, the table and the "what it means" line as printed. Then name one thing to fix: the finding, the choosing, or the amount of data.
+
+## Several tools
+
+Make one CSV per tool, all from the same videos, and run `python3 pick_vs_people.py rank PEOPLE.csv "NAME=TOOL.csv" "NAME=TOOL.csv"`. Report the first line and the whole table. Call one tool better than another only when the "Clearly ahead of place" column says so. A higher percentage alone is not enough.
 
 ## Rules
 
